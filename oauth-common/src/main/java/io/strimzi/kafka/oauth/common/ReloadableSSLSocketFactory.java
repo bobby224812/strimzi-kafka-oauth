@@ -20,7 +20,6 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
-import java.util.Arrays;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -147,7 +146,7 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
             return;
         }
 
-        if (Arrays.equals(contentHash, previous.contentHash)) {
+        if (MessageDigest.isEqual(contentHash, previous.contentHash)) {
             // Content is unchanged (for example after a Kubernetes Secret/ConfigMap symlink refresh or touch).
             // Update the observed metadata so subsequent calls return to the fast path without hashing again.
             lastState = new FileState(metadata, contentHash);
