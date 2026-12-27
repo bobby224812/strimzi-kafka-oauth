@@ -14,11 +14,19 @@ import java.io.FileOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 public class ReloadableSSLSocketFactoryTest {
 
@@ -46,6 +54,7 @@ public class ReloadableSSLSocketFactoryTest {
         ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file, countingSupplier(calls));
         SSLSocketFactory delegate = factory.currentDelegate();
 
+        Files.writeString(file.toPath(), "updated-placeholder");
         Assert.assertTrue(file.setLastModified(modified + 10_000));
         factory.createSocket().close();
 
@@ -55,6 +64,23 @@ public class ReloadableSSLSocketFactoryTest {
         // no further reload without another change
         factory.createSocket().close();
         Assert.assertEquals(2, calls.get());
+    }
+
+    @Test
+    public void testDoesNotReloadWhenOnlyLastModifiedChanges() throws Exception {
+        File file = createTempTruststoreFile();
+        long modified = System.currentTimeMillis();
+        Assert.assertTrue(file.setLastModified(modified));
+
+        AtomicInteger calls = new AtomicInteger();
+        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file, countingSupplier(calls));
+        SSLSocketFactory delegate = factory.currentDelegate();
+
+        Assert.assertTrue(file.setLastModified(modified + 10_000));
+        factory.createSocket().close();
+
+        Assert.assertEquals("Changing only modification time without changing content should not reload", 1, calls.get());
+        Assert.assertSame(delegate, factory.currentDelegate());
     }
 
     @Test
@@ -94,12 +120,14 @@ public class ReloadableSSLSocketFactoryTest {
         SSLSocketFactory delegate = factory.currentDelegate();
 
         // the reload fails: the previous delegate is kept and createSocket() still works
+        Files.writeString(file.toPath(), "broken-content");
         Assert.assertTrue(file.setLastModified(modified + 10_000));
         factory.createSocket().close();
         Assert.assertEquals(2, calls.get());
         Assert.assertSame(delegate, factory.currentDelegate());
 
         // the next change retries the reload, and this time it succeeds
+        Files.writeString(file.toPath(), "recovered-content");
         Assert.assertTrue(file.setLastModified(modified + 20_000));
         factory.createSocket().close();
         Assert.assertEquals(3, calls.get());
@@ -124,6 +152,7 @@ public class ReloadableSSLSocketFactoryTest {
         SSLSocketFactory delegate = factory.currentDelegate();
 
         // the reload fails: the previous delegate is kept
+        Files.writeString(file.toPath(), "broken-content");
         Assert.assertTrue(file.setLastModified(modified + 10_000));
         factory.createSocket().close();
         Assert.assertEquals(2, calls.get());
@@ -193,6 +222,215 @@ public class ReloadableSSLSocketFactoryTest {
     public void testToStringReturnsSimpleName() {
         ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(new File("dummy.p12"), () -> newDelegateFactory());
         Assert.assertEquals("ReloadableSSLSocketFactory", factory.toString());
+    }
+
+    @Test
+    public void testConcurrentCallerWaitsForInProgressReload() throws Exception {
+        File file = createTempTruststoreFile();
+        long modified = System.currentTimeMillis();
+        Assert.assertTrue(file.setLastModified(modified));
+
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch reloadStarted = new CountDownLatch(1);
+        CountDownLatch allowReloadToFinish = new CountDownLatch(1);
+        AtomicReference<SSLSocketFactory> newDelegate = new AtomicReference<>();
+
+        Supplier<SSLSocketFactory> supplier = () -> {
+            int call = calls.incrementAndGet();
+            SSLSocketFactory created = newDelegateFactory();
+            if (call == 2) {
+                newDelegate.set(created);
+                reloadStarted.countDown();
+                try {
+                    Assert.assertTrue("Reload gate was not released in time", allowReloadToFinish.await(10, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(e);
+                }
+            }
+            return created;
+        };
+
+        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file, supplier);
+        SSLSocketFactory initialDelegate = factory.currentDelegate();
+
+        // Write different content and advance mtime so the reload starts.
+        Files.writeString(file.toPath(), "updated-placeholder");
+        Assert.assertTrue(file.setLastModified(modified + 10_000));
+
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> first = executor.submit(() -> {
+                try {
+                    factory.createSocket().close();
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+
+            Assert.assertTrue("Reload did not start in time", reloadStarted.await(10, TimeUnit.SECONDS));
+
+            // A second thread calling createSocket() during the reload must block until the reload finishes
+            // rather than seeing the newly published state early and using the old delegate.
+            CountDownLatch secondStarted = new CountDownLatch(1);
+            CountDownLatch secondFinished = new CountDownLatch(1);
+            Future<SSLSocketFactory> second = executor.submit(() -> {
+                secondStarted.countDown();
+                factory.createSocket().close();
+                SSLSocketFactory observed = factory.currentDelegate();
+                secondFinished.countDown();
+                return observed;
+            });
+
+            Assert.assertTrue(secondStarted.await(10, TimeUnit.SECONDS));
+            Assert.assertFalse("Second caller should wait for the in-progress reload instead of returning early with the old delegate",
+                    secondFinished.await(200, TimeUnit.MILLISECONDS));
+
+            allowReloadToFinish.countDown();
+            first.get(10, TimeUnit.SECONDS);
+            SSLSocketFactory observedBySecond = second.get(10, TimeUnit.SECONDS);
+
+            Assert.assertEquals(2, calls.get());
+            Assert.assertNotSame(initialDelegate, observedBySecond);
+            Assert.assertSame(newDelegate.get(), observedBySecond);
+        } finally {
+            allowReloadToFinish.countDown();
+            executor.shutdownNow();
+            executor.awaitTermination(5, TimeUnit.SECONDS);
+        }
+    }
+
+    @Test
+    public void testEmptyPemFileReloadKeepsPreviousFactory() throws Exception {
+        File pemFile = File.createTempFile("truststore_", ".crt");
+        pemFile.deleteOnExit();
+        Files.copy(certificatePath("ca.crt"), pemFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        long modified = System.currentTimeMillis();
+        Assert.assertTrue(pemFile.setLastModified(modified));
+
+        ReloadableSSLSocketFactory factory = (ReloadableSSLSocketFactory) SSLUtil.createSSLFactory(
+                pemFile.getAbsolutePath(), null, null, "pem", null);
+        SSLSocketFactory initialDelegate = factory.currentDelegate();
+
+        // Simulate a rotation that temporarily truncates the PEM file to zero bytes.
+        Files.write(pemFile.toPath(), new byte[0]);
+        Assert.assertTrue(pemFile.setLastModified(modified + 10_000));
+
+        factory.createSocket().close();
+        Assert.assertSame("Truncating a PEM file must keep the previous delegate instead of installing an empty truststore",
+                initialDelegate, factory.currentDelegate());
+
+        // Replacing the empty file with a valid certificate reloads the delegate.
+        Files.copy(certificatePath("hydra.crt"), pemFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        Assert.assertTrue(pemFile.setLastModified(modified + 20_000));
+
+        factory.createSocket().close();
+        Assert.assertNotSame("Restoring valid PEM content should reload the delegate",
+                initialDelegate, factory.currentDelegate());
+    }
+
+    @Test(expected = ConfigException.class)
+    public void testEmptyPemDataIsRejected() {
+        SSLUtil.createSSLFactory(null, "", null, "pem", null);
+    }
+
+    @Test
+    public void testMissingFileKeepsPreviousFactoryAndRecoversWithoutReloadingSameContent() throws Exception {
+        Path root = Files.createTempDirectory("missing_truststore_");
+        try {
+            Path file = root.resolve("ca.crt");
+            byte[] original = Files.readAllBytes(certificatePath("ca.crt"));
+            byte[] rotated = Files.readAllBytes(certificatePath("hydra.crt"));
+            Files.write(file, original);
+
+            AtomicInteger calls = new AtomicInteger();
+            ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file.toFile(), countingSupplier(calls));
+            SSLSocketFactory initialDelegate = factory.currentDelegate();
+
+            // Delete the file temporarily: previous delegate stays active.
+            Files.delete(file);
+            factory.createSocket().close();
+            factory.createSocket().close();
+            Assert.assertEquals(1, calls.get());
+            Assert.assertSame(initialDelegate, factory.currentDelegate());
+
+            // Restore identical content: no unnecessary reload.
+            Files.write(file, original);
+            factory.createSocket().close();
+            Assert.assertEquals(1, calls.get());
+            Assert.assertSame(initialDelegate, factory.currentDelegate());
+
+            // Replace with new content: reloads.
+            Files.write(file, rotated);
+            factory.createSocket().close();
+            Assert.assertEquals(2, calls.get());
+            Assert.assertNotSame(initialDelegate, factory.currentDelegate());
+        } finally {
+            deleteRecursively(root);
+        }
+    }
+
+    @Test
+    public void testSymlinkSwapFollowsKubernetesStyleRotationAndSkipsIdenticalContent() throws Exception {
+        Path root = Files.createTempDirectory("k8s_truststore_");
+        Path dir1 = Files.createDirectory(root.resolve("dir1"));
+        Path dir2 = Files.createDirectory(root.resolve("dir2"));
+        Path dir3 = Files.createDirectory(root.resolve("dir3"));
+        try {
+            byte[] cert1 = Files.readAllBytes(certificatePath("ca.crt"));
+            byte[] cert2 = Files.readAllBytes(certificatePath("hydra.crt"));
+            Files.write(dir1.resolve("ca.crt"), cert1);
+            // Identical content in a new directory (simulates kubelet refreshing ..data without changing ca.crt).
+            Files.write(dir2.resolve("ca.crt"), cert1);
+            Files.write(dir3.resolve("ca.crt"), cert2);
+
+            Path dataLink = root.resolve("..data");
+            Files.createSymbolicLink(dataLink, dir1);
+            Path mountedFile = root.resolve("ca.crt");
+            Files.createSymbolicLink(mountedFile, dataLink.resolve("ca.crt"));
+
+            long modified = System.currentTimeMillis();
+            Assert.assertTrue(dir1.resolve("ca.crt").toFile().setLastModified(modified));
+            Assert.assertTrue(dir2.resolve("ca.crt").toFile().setLastModified(modified + 10_000));
+            Assert.assertTrue(dir3.resolve("ca.crt").toFile().setLastModified(modified + 10_000));
+
+            AtomicInteger calls = new AtomicInteger();
+            ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(mountedFile.toFile(), countingSupplier(calls));
+            SSLSocketFactory initialDelegate = factory.currentDelegate();
+
+            // Atomic ..data swap to a directory holding identical bytes must not rebuild the delegate.
+            swapSymlink(root, dataLink, dir2);
+            factory.createSocket().close();
+            Assert.assertEquals("Symlink swap to identical content should not reload", 1, calls.get());
+            Assert.assertSame(initialDelegate, factory.currentDelegate());
+
+            // Atomic ..data swap to a directory holding different bytes with the same timestamp must reload.
+            swapSymlink(root, dataLink, dir3);
+            factory.createSocket().close();
+            Assert.assertEquals("Symlink swap to new content should reload", 2, calls.get());
+            Assert.assertNotSame(initialDelegate, factory.currentDelegate());
+        } finally {
+            deleteRecursively(root);
+        }
+    }
+
+    private static void swapSymlink(Path root, Path link, Path target) throws Exception {
+        Path tmp = root.resolve("..data_tmp");
+        Files.deleteIfExists(tmp);
+        Files.createSymbolicLink(tmp, target);
+        Files.move(tmp, link, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    }
+
+    private static void deleteRecursively(Path root) throws Exception {
+        try (Stream<Path> stream = Files.walk(root)) {
+            stream.sorted((a, b) -> b.compareTo(a)).forEach(path -> {
+                try {
+                    Files.deleteIfExists(path);
+                } catch (Exception ignored) {
+                    // best effort cleanup
+                }
+            });
+        }
     }
 
     private static Supplier<SSLSocketFactory> countingSupplier(AtomicInteger calls) {

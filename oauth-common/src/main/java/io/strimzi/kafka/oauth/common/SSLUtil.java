@@ -159,6 +159,10 @@ public class SSLUtil {
             store.setCertificateEntry(alias, cert);
         }
 
+        if (store.size() == 0) {
+            throw new CertificateException("No certificates found in PEM truststore");
+        }
+
         return store;
     }
 }

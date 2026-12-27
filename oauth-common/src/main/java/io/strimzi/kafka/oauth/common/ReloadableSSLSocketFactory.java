@@ -10,8 +10,17 @@ import org.slf4j.LoggerFactory;
 import javax.net.ssl.SSLSocketFactory;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.attribute.FileTime;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -19,24 +28,29 @@ import java.util.function.Supplier;
  * An {@link SSLSocketFactory} that picks up changes to a file based truststore at runtime.
  * <p>
  * It wraps a delegate factory created from the truststore file. On every {@code createSocket()} call it checks
- * the file's last modification time and size, and if either changed since the current delegate was created,
- * a new delegate is created from the file and swapped in. This allows a rotated CA certificate to take effect
- * without restarting the Kafka broker.
+ * the file's last modification time, size, and file identity (following symlinks, such as Kubernetes Secret or
+ * ConfigMap mounts). If any of those attributes changed, it computes the SHA-256 hash of the file content and
+ * rebuilds the delegate only if the content actually changed. This allows a rotated CA certificate to take
+ * effect without restarting the Kafka broker, while avoiding unnecessary reloads when metadata or symlink
+ * targets refresh with identical content.
  * <p>
- * If reloading fails (for example because the file is temporarily missing or only partially written), the
- * previously created delegate is kept. The failed reload is not retried until the file's last modification
- * time or size changes again, so a broken truststore does not cause a reload attempt (and a WARN log)
+ * While a reload is in progress, concurrent callers wait on the reload lock and receive the updated delegate
+ * once the reload finishes. If reloading fails (for example because the file is temporarily missing, empty,
+ * or only partially written), the previously created delegate is kept. The failed reload is not retried until
+ * the file content changes again, so a broken truststore does not cause a reload attempt (and a WARN log)
  * on every call.
  * <p>
- * Including the size in the check makes detection more robust on file systems with coarse timestamp
- * granularity, but a file replaced with different content of the same size within the same timestamp tick
- * may still not be picked up.
+ * Gating the hash check on file attributes keeps the steady-state path to a single metadata lookup, but an
+ * in-place overwrite with different content of the exact same size within the same file-system timestamp tick
+ * (without changing the file identity) may still not be picked up until the next change.
  */
 public class ReloadableSSLSocketFactory extends SSLSocketFactory {
 
     private static final Logger log = LoggerFactory.getLogger(ReloadableSSLSocketFactory.class);
+    private static final int READ_BUFFER_SIZE = 8192;
 
     private final File truststoreFile;
+    private final Path truststorePath;
     private final Supplier<SSLSocketFactory> factorySupplier;
     private final Object reloadLock = new Object();
 
@@ -53,45 +67,120 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
      */
     public ReloadableSSLSocketFactory(File truststoreFile, Supplier<SSLSocketFactory> factorySupplier) {
         this.truststoreFile = truststoreFile;
+        this.truststorePath = truststoreFile.toPath();
         this.factorySupplier = factorySupplier;
         // Capture the file state before creating the delegate, so a file replaced in between is detected as changed
-        this.lastState = currentState();
+        this.lastState = captureInitialState();
         this.delegate = factorySupplier.get();
     }
 
-    private FileState currentState() {
-        return new FileState(truststoreFile.lastModified(), truststoreFile.length());
+    private FileState captureInitialState() {
+        FileMetadata metadata = readMetadata();
+        if (!metadata.exists) {
+            return new FileState(metadata, null);
+        }
+        try {
+            return new FileState(metadata, computeSha256(truststorePath));
+        } catch (IOException e) {
+            return new FileState(e instanceof NoSuchFileException ? FileMetadata.MISSING : metadata, null);
+        }
+    }
+
+    private FileMetadata readMetadata() {
+        try {
+            // readAttributes follows symlinks by default, so symlink targets such as Kubernetes
+            // Secret/ConfigMap mounts (for example file -> ..data/file) are inspected.
+            BasicFileAttributes attrs = Files.readAttributes(truststorePath, BasicFileAttributes.class);
+            return new FileMetadata(true, attrs.lastModifiedTime(), attrs.size(), attrs.fileKey());
+        } catch (IOException e) {
+            return FileMetadata.MISSING;
+        }
+    }
+
+    private static byte[] computeSha256(Path path) throws IOException {
+        MessageDigest digest;
+        try {
+            digest = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 algorithm is not available", e);
+        }
+        try (InputStream is = Files.newInputStream(path)) {
+            byte[] buffer = new byte[READ_BUFFER_SIZE];
+            int read;
+            while ((read = is.read(buffer)) != -1) {
+                digest.update(buffer, 0, read);
+            }
+        }
+        return digest.digest();
     }
 
     private SSLSocketFactory getDelegate() {
-        FileState state = currentState();
-        if (!state.equals(lastState)) {
+        FileMetadata metadata = readMetadata();
+        if (!metadata.equals(lastState.metadata)) {
             synchronized (reloadLock) {
-                state = currentState();
-                if (!state.equals(lastState)) {
-                    try {
-                        // Record the new file state before reloading, so a broken truststore
-                        // is not retried (and WARN logged) on every call until the file changes again.
-                        lastState = state;
-                        SSLSocketFactory fresh = factorySupplier.get();
-                        delegate = fresh;
-                        log.info("Reloaded truststore: {}", truststoreFile);
-                    } catch (RuntimeException e) {
-                        log.warn("Failed to reload truststore: {} - keeping the previously loaded truststore", truststoreFile, e);
-                    }
+                FileState previous = lastState;
+                metadata = readMetadata();
+                if (!metadata.equals(previous.metadata)) {
+                    reloadIfContentChanged(metadata, previous);
                 }
             }
         }
         return delegate;
     }
 
-    private static final class FileState {
-        private final long lastModified;
-        private final long length;
+    private void reloadIfContentChanged(FileMetadata metadata, FileState previous) {
+        if (!metadata.exists) {
+            // Keep the previous content hash so restoring the same bytes does not rebuild unnecessarily,
+            // and record MISSING so a warning is not logged on every call while the file stays absent.
+            log.warn("Truststore file is missing or unreadable: {} - keeping the previously loaded truststore", truststoreFile);
+            lastState = new FileState(FileMetadata.MISSING, previous.contentHash);
+            return;
+        }
 
-        FileState(long lastModified, long length) {
-            this.lastModified = lastModified;
-            this.length = length;
+        byte[] contentHash;
+        try {
+            contentHash = computeSha256(truststorePath);
+        } catch (IOException e) {
+            log.warn("Failed to read truststore: {} - keeping the previously loaded truststore", truststoreFile, e);
+            FileMetadata observed = e instanceof NoSuchFileException ? FileMetadata.MISSING : metadata;
+            lastState = new FileState(observed, previous.contentHash);
+            return;
+        }
+
+        if (Arrays.equals(contentHash, previous.contentHash)) {
+            // Content is unchanged (for example after a Kubernetes Secret/ConfigMap symlink refresh or touch).
+            // Update the observed metadata so subsequent calls return to the fast path without hashing again.
+            lastState = new FileState(metadata, contentHash);
+            return;
+        }
+
+        try {
+            SSLSocketFactory fresh = factorySupplier.get();
+            delegate = fresh;
+            log.info("Reloaded truststore: {}", truststoreFile);
+        } catch (RuntimeException e) {
+            log.warn("Failed to reload truststore: {} - keeping the previously loaded truststore", truststoreFile, e);
+        } finally {
+            // Publish the attempted state only after the reload completes or fails, so concurrent callers
+            // wait on reloadLock instead of using the old delegate, and a failed reload is not retried
+            // until the file content changes again.
+            lastState = new FileState(metadata, contentHash);
+        }
+    }
+
+    private static final class FileMetadata {
+        private static final FileMetadata MISSING = new FileMetadata(false, null, -1L, null);
+
+        private final boolean exists;
+        private final FileTime lastModifiedTime;
+        private final long size;
+        private final Object fileKey;
+
+        FileMetadata(boolean exists, FileTime lastModifiedTime, long size, Object fileKey) {
+            this.exists = exists;
+            this.lastModifiedTime = lastModifiedTime;
+            this.size = size;
+            this.fileKey = fileKey;
         }
 
         @Override
@@ -99,16 +188,29 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
             if (this == o) {
                 return true;
             }
-            if (!(o instanceof FileState)) {
+            if (!(o instanceof FileMetadata)) {
                 return false;
             }
-            FileState other = (FileState) o;
-            return lastModified == other.lastModified && length == other.length;
+            FileMetadata other = (FileMetadata) o;
+            return exists == other.exists
+                    && size == other.size
+                    && Objects.equals(lastModifiedTime, other.lastModifiedTime)
+                    && Objects.equals(fileKey, other.fileKey);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(lastModified, length);
+            return Objects.hash(exists, lastModifiedTime, size, fileKey);
+        }
+    }
+
+    private static final class FileState {
+        private final FileMetadata metadata;
+        private final byte[] contentHash;
+
+        FileState(FileMetadata metadata, byte[] contentHash) {
+            this.metadata = metadata;
+            this.contentHash = contentHash;
         }
     }
 
