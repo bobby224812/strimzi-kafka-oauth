@@ -52,7 +52,7 @@ public class SSLUtil {
             return createDelegateSSLFactory(truststore, truststoreData, password, type, rnd);
         }
         return new ReloadableSSLSocketFactory(truststoreFile,
-            () -> createDelegateSSLFactory(truststore, truststoreData, password, type, rnd));
+            snapshot -> createDelegateSSLFactory(snapshot, truststore, password, type, rnd));
     }
 
     /**
@@ -99,6 +99,41 @@ public class SSLUtil {
             return null;
         }
 
+        return createSocketFactory(store, truststore, rnd);
+    }
+
+    @SuppressFBWarnings(value = "REC_CATCH_EXCEPTION",
+            justification = "Avoid enumerating all checked exceptions in try-with-resources")
+    private static SSLSocketFactory createDelegateSSLFactory(byte[] snapshot, String truststore, String password, String type, String rnd) {
+        KeyStore store;
+
+        if (type != null && "pem".equals(type.toLowerCase(Locale.ENGLISH))) {
+            if (snapshot == null) {
+                throw new ConfigException("Failed to load PEM truststore: " + truststore,
+                        new IOException("Truststore file is missing or unreadable: " + truststore));
+            }
+            try (ByteArrayInputStream is = new ByteArrayInputStream(snapshot)) {
+                store = loadPEMCertificates(is);
+            } catch (Exception e) {
+                throw new ConfigException("Failed to load PEM truststore: " + truststore, e);
+            }
+        } else {
+            if (snapshot == null) {
+                throw new ConfigException("Failed to load truststore: " + truststore,
+                        new IOException("Truststore file is missing or unreadable: " + truststore));
+            }
+            try (ByteArrayInputStream is = new ByteArrayInputStream(snapshot)) {
+                store = KeyStore.getInstance(type != null ? type : KeyStore.getDefaultType());
+                store.load(is, password != null ? password.toCharArray() : new char[0]);
+            } catch (Exception e) {
+                throw new ConfigException("Failed to load truststore: " + truststore, e);
+            }
+        }
+
+        return createSocketFactory(store, truststore, rnd);
+    }
+
+    private static SSLSocketFactory createSocketFactory(KeyStore store, String truststore, String rnd) {
         X509TrustManager tm;
         try {
             TrustManagerFactory tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());

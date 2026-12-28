@@ -10,7 +10,6 @@ import org.slf4j.LoggerFactory;
 import javax.net.ssl.SSLSocketFactory;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.nio.file.Files;
@@ -21,16 +20,19 @@ import java.nio.file.attribute.FileTime;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Objects;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 /**
  * An {@link SSLSocketFactory} that picks up changes to a file based truststore at runtime.
  * <p>
  * It wraps a delegate factory created from the truststore file. On every {@code createSocket()} call it checks
  * the file's last modification time, size, and file identity (following symlinks, such as Kubernetes Secret or
- * ConfigMap mounts). If any of those attributes changed, it computes the SHA-256 hash of the file content and
- * rebuilds the delegate only if the content actually changed. This allows a rotated CA certificate to take
- * effect without restarting the Kafka broker, while avoiding unnecessary reloads when metadata or symlink
+ * ConfigMap mounts). If any of those attributes changed, it reads the file once into a byte snapshot,
+ * computes the SHA-256 hash of that snapshot, and rebuilds the delegate from the same snapshot only if
+ * the content actually changed. Hashing and loading from one snapshot means a rotation during a reload
+ * cannot leave a recorded hash that does not match the truststore the delegate was built from. This allows
+ * a rotated CA certificate to take effect without restarting the Kafka broker, while avoiding unnecessary
+ * reloads when metadata or symlink
  * targets refresh with identical content.
  * <p>
  * While a reload is in progress, concurrent callers wait on the reload lock and receive the updated delegate
@@ -46,43 +48,44 @@ import java.util.function.Supplier;
 public class ReloadableSSLSocketFactory extends SSLSocketFactory {
 
     private static final Logger log = LoggerFactory.getLogger(ReloadableSSLSocketFactory.class);
-    private static final int READ_BUFFER_SIZE = 8192;
 
     private final File truststoreFile;
     private final Path truststorePath;
-    private final Supplier<SSLSocketFactory> factorySupplier;
+    private final Function<byte[], SSLSocketFactory> factoryFunction;
     private final Object reloadLock = new Object();
 
     private volatile SSLSocketFactory delegate;
     private volatile FileState lastState;
 
     /**
-     * Create a new instance wrapping a delegate created by the given supplier.
+     * Create a new instance wrapping a delegate created by the given function.
      * The initial delegate is created eagerly, so an unusable truststore fails fast, the same way it does
      * without reloading.
      *
      * @param truststoreFile The truststore file to watch for changes
-     * @param factorySupplier A supplier that creates a new delegate factory from the current truststore file content
+     * @param factoryFunction A function that creates a new delegate factory from a snapshot of the
+     *                        truststore file content, or from {@code null} when the file cannot be read
      */
-    public ReloadableSSLSocketFactory(File truststoreFile, Supplier<SSLSocketFactory> factorySupplier) {
+    public ReloadableSSLSocketFactory(File truststoreFile, Function<byte[], SSLSocketFactory> factoryFunction) {
         this.truststoreFile = truststoreFile;
         this.truststorePath = truststoreFile.toPath();
-        this.factorySupplier = factorySupplier;
-        // Capture the file state before creating the delegate, so a file replaced in between is detected as changed
-        this.lastState = captureInitialState();
-        this.delegate = factorySupplier.get();
-    }
-
-    private FileState captureInitialState() {
+        this.factoryFunction = factoryFunction;
+        // Read the metadata before the snapshot, so a file replaced in between is detected as changed
+        // on the next call. Hash and load from the same snapshot bytes.
         FileMetadata metadata = readMetadata();
-        if (!metadata.exists) {
-            return new FileState(metadata, null);
+        byte[] snapshot = null;
+        byte[] contentHash = null;
+        if (metadata.exists) {
+            try {
+                snapshot = Files.readAllBytes(truststorePath);
+                contentHash = computeSha256(snapshot);
+            } catch (IOException e) {
+                metadata = e instanceof NoSuchFileException ? FileMetadata.MISSING : metadata;
+                snapshot = null;
+            }
         }
-        try {
-            return new FileState(metadata, computeSha256(truststorePath));
-        } catch (IOException e) {
-            return new FileState(e instanceof NoSuchFileException ? FileMetadata.MISSING : metadata, null);
-        }
+        this.lastState = new FileState(metadata, contentHash);
+        this.delegate = factoryFunction.apply(snapshot);
     }
 
     private FileMetadata readMetadata() {
@@ -96,21 +99,12 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
         }
     }
 
-    private static byte[] computeSha256(Path path) throws IOException {
-        MessageDigest digest;
+    private static byte[] computeSha256(byte[] snapshot) {
         try {
-            digest = MessageDigest.getInstance("SHA-256");
+            return MessageDigest.getInstance("SHA-256").digest(snapshot);
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 algorithm is not available", e);
         }
-        try (InputStream is = Files.newInputStream(path)) {
-            byte[] buffer = new byte[READ_BUFFER_SIZE];
-            int read;
-            while ((read = is.read(buffer)) != -1) {
-                digest.update(buffer, 0, read);
-            }
-        }
-        return digest.digest();
     }
 
     private SSLSocketFactory getDelegate() {
@@ -136,9 +130,11 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
             return;
         }
 
+        byte[] snapshot;
         byte[] contentHash;
         try {
-            contentHash = computeSha256(truststorePath);
+            snapshot = Files.readAllBytes(truststorePath);
+            contentHash = computeSha256(snapshot);
         } catch (IOException e) {
             log.warn("Failed to read truststore: {} - keeping the previously loaded truststore", truststoreFile, e);
             FileMetadata observed = e instanceof NoSuchFileException ? FileMetadata.MISSING : metadata;
@@ -154,7 +150,7 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
         }
 
         try {
-            SSLSocketFactory fresh = factorySupplier.get();
+            SSLSocketFactory fresh = factoryFunction.apply(snapshot);
             delegate = fresh;
             log.info("Reloaded truststore: {}", truststoreFile);
         } catch (RuntimeException e) {
@@ -164,52 +160,6 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
             // wait on reloadLock instead of using the old delegate, and a failed reload is not retried
             // until the file content changes again.
             lastState = new FileState(metadata, contentHash);
-        }
-    }
-
-    private static final class FileMetadata {
-        private static final FileMetadata MISSING = new FileMetadata(false, null, -1L, null);
-
-        private final boolean exists;
-        private final FileTime lastModifiedTime;
-        private final long size;
-        private final Object fileKey;
-
-        FileMetadata(boolean exists, FileTime lastModifiedTime, long size, Object fileKey) {
-            this.exists = exists;
-            this.lastModifiedTime = lastModifiedTime;
-            this.size = size;
-            this.fileKey = fileKey;
-        }
-
-        @Override
-        public boolean equals(Object o) {
-            if (this == o) {
-                return true;
-            }
-            if (!(o instanceof FileMetadata)) {
-                return false;
-            }
-            FileMetadata other = (FileMetadata) o;
-            return exists == other.exists
-                    && size == other.size
-                    && Objects.equals(lastModifiedTime, other.lastModifiedTime)
-                    && Objects.equals(fileKey, other.fileKey);
-        }
-
-        @Override
-        public int hashCode() {
-            return Objects.hash(exists, lastModifiedTime, size, fileKey);
-        }
-    }
-
-    private static final class FileState {
-        private final FileMetadata metadata;
-        private final byte[] contentHash;
-
-        FileState(FileMetadata metadata, byte[] contentHash) {
-            this.metadata = metadata;
-            this.contentHash = contentHash;
         }
     }
 
@@ -266,5 +216,51 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
     @Override
     public Socket createSocket(InetAddress address, int port, InetAddress localAddress, int localPort) throws IOException {
         return getDelegate().createSocket(address, port, localAddress, localPort);
+    }
+
+    private static final class FileMetadata {
+        private static final FileMetadata MISSING = new FileMetadata(false, null, -1L, null);
+
+        private final boolean exists;
+        private final FileTime lastModifiedTime;
+        private final long size;
+        private final Object fileKey;
+
+        FileMetadata(boolean exists, FileTime lastModifiedTime, long size, Object fileKey) {
+            this.exists = exists;
+            this.lastModifiedTime = lastModifiedTime;
+            this.size = size;
+            this.fileKey = fileKey;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (!(o instanceof FileMetadata)) {
+                return false;
+            }
+            FileMetadata other = (FileMetadata) o;
+            return exists == other.exists
+                    && size == other.size
+                    && Objects.equals(lastModifiedTime, other.lastModifiedTime)
+                    && Objects.equals(fileKey, other.fileKey);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(exists, lastModifiedTime, size, fileKey);
+        }
+    }
+
+    private static final class FileState {
+        private final FileMetadata metadata;
+        private final byte[] contentHash;
+
+        FileState(FileMetadata metadata, byte[] contentHash) {
+            this.metadata = metadata;
+            this.contentHash = contentHash;
+        }
     }
 }

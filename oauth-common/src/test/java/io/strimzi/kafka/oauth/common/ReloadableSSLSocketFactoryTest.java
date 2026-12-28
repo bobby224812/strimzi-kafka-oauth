@@ -18,6 +18,9 @@ import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,7 +28,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Supplier;
+import java.util.function.Function;
 import java.util.stream.Stream;
 
 public class ReloadableSSLSocketFactoryTest {
@@ -109,7 +112,7 @@ public class ReloadableSSLSocketFactoryTest {
         Assert.assertTrue(file.setLastModified(modified));
 
         AtomicInteger calls = new AtomicInteger();
-        Supplier<SSLSocketFactory> supplier = () -> {
+        Function<byte[], SSLSocketFactory> supplier = snapshot -> {
             if (calls.incrementAndGet() == 2) {
                 throw new ConfigException("Simulated reload failure");
             }
@@ -141,7 +144,7 @@ public class ReloadableSSLSocketFactoryTest {
         Assert.assertTrue(file.setLastModified(modified));
 
         AtomicInteger calls = new AtomicInteger();
-        Supplier<SSLSocketFactory> supplier = () -> {
+        Function<byte[], SSLSocketFactory> supplier = snapshot -> {
             if (calls.incrementAndGet() == 2) {
                 throw new ConfigException("Simulated reload failure");
             }
@@ -220,7 +223,7 @@ public class ReloadableSSLSocketFactoryTest {
 
     @Test
     public void testToStringReturnsSimpleName() {
-        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(new File("dummy.p12"), () -> newDelegateFactory());
+        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(new File("dummy.p12"), snapshot -> newDelegateFactory());
         Assert.assertEquals("ReloadableSSLSocketFactory", factory.toString());
     }
 
@@ -235,7 +238,7 @@ public class ReloadableSSLSocketFactoryTest {
         CountDownLatch allowReloadToFinish = new CountDownLatch(1);
         AtomicReference<SSLSocketFactory> newDelegate = new AtomicReference<>();
 
-        Supplier<SSLSocketFactory> supplier = () -> {
+        Function<byte[], SSLSocketFactory> supplier = snapshot -> {
             int call = calls.incrementAndGet();
             SSLSocketFactory created = newDelegateFactory();
             if (call == 2) {
@@ -414,6 +417,100 @@ public class ReloadableSSLSocketFactoryTest {
         }
     }
 
+    @Test
+    public void testInitializationUsesSingleSnapshot() throws Exception {
+        File file = createTempTruststoreFile();
+        byte[] content = Files.readAllBytes(file.toPath());
+        List<byte[]> snapshots = new ArrayList<>();
+
+        new ReloadableSSLSocketFactory(file, snapshot -> {
+            snapshots.add(snapshot == null ? null : snapshot.clone());
+            return newDelegateFactory();
+        });
+
+        Assert.assertEquals(1, snapshots.size());
+        Assert.assertArrayEquals("Initial delegate should be built from the file content read at construction",
+                content, snapshots.get(0));
+    }
+
+    @Test
+    public void testRotationDuringReloadUsesSnapshotAndNextCallPicksUpNewContent() throws Exception {
+        File file = File.createTempFile("truststore_", ".p12");
+        file.deleteOnExit();
+        long modified = System.currentTimeMillis();
+        Files.writeString(file.toPath(), "content-a");
+        Assert.assertTrue(file.setLastModified(modified));
+
+        List<byte[]> snapshots = new ArrayList<>();
+        AtomicInteger calls = new AtomicInteger();
+        Function<byte[], SSLSocketFactory> supplier = snapshot -> {
+            snapshots.add(snapshot == null ? null : snapshot.clone());
+            if (calls.incrementAndGet() == 2) {
+                // Rotate the file again while the reload is in progress.
+                try {
+                    Files.writeString(file.toPath(), "content-c-longer");
+                    Assert.assertTrue(file.setLastModified(modified + 20_000));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+            return newDelegateFactory();
+        };
+
+        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file, supplier);
+
+        Files.writeString(file.toPath(), "content-b");
+        Assert.assertTrue(file.setLastModified(modified + 10_000));
+        factory.createSocket().close();
+
+        Assert.assertEquals(2, calls.get());
+        Assert.assertArrayEquals("Reload should build the delegate from the snapshot it hashed",
+                "content-b".getBytes(java.nio.charset.StandardCharsets.UTF_8), snapshots.get(1));
+
+        // The rotation that happened during the reload is picked up on the next call.
+        factory.createSocket().close();
+        Assert.assertEquals(3, calls.get());
+        Assert.assertArrayEquals("content-c-longer".getBytes(java.nio.charset.StandardCharsets.UTF_8), snapshots.get(2));
+    }
+
+    @Test
+    public void testFailedLoadThenRestorationReloads() throws Exception {
+        File file = File.createTempFile("truststore_", ".p12");
+        file.deleteOnExit();
+        long modified = System.currentTimeMillis();
+        Files.writeString(file.toPath(), "content-a");
+        Assert.assertTrue(file.setLastModified(modified));
+
+        AtomicInteger calls = new AtomicInteger();
+        Function<byte[], SSLSocketFactory> supplier = snapshot -> {
+            calls.incrementAndGet();
+            if (Arrays.equals(snapshot, "broken-b".getBytes(java.nio.charset.StandardCharsets.UTF_8))) {
+                throw new ConfigException("Simulated reload failure");
+            }
+            return newDelegateFactory();
+        };
+
+        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file, supplier);
+        SSLSocketFactory delegate = factory.currentDelegate();
+
+        Files.writeString(file.toPath(), "broken-b");
+        Assert.assertTrue(file.setLastModified(modified + 10_000));
+        factory.createSocket().close();
+        Assert.assertEquals(2, calls.get());
+        Assert.assertSame(delegate, factory.currentDelegate());
+
+        // No retry while the broken content is unchanged.
+        factory.createSocket().close();
+        Assert.assertEquals(2, calls.get());
+
+        // Restoring the previous content reloads instead of being masked by the failed attempt.
+        Files.writeString(file.toPath(), "content-a");
+        Assert.assertTrue(file.setLastModified(modified + 20_000));
+        factory.createSocket().close();
+        Assert.assertEquals(3, calls.get());
+        Assert.assertNotSame(delegate, factory.currentDelegate());
+    }
+
     private static void swapSymlink(Path root, Path link, Path target) throws Exception {
         Path tmp = root.resolve("..data_tmp");
         Files.deleteIfExists(tmp);
@@ -433,8 +530,8 @@ public class ReloadableSSLSocketFactoryTest {
         }
     }
 
-    private static Supplier<SSLSocketFactory> countingSupplier(AtomicInteger calls) {
-        return () -> {
+    private static Function<byte[], SSLSocketFactory> countingSupplier(AtomicInteger calls) {
+        return snapshot -> {
             calls.incrementAndGet();
             return newDelegateFactory();
         };
