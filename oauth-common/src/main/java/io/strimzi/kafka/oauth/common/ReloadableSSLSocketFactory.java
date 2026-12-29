@@ -37,9 +37,11 @@ import java.util.function.Function;
  * <p>
  * While a reload is in progress, concurrent callers wait on the reload lock and receive the updated delegate
  * once the reload finishes. If reloading fails (for example because the file is temporarily missing, empty,
- * or only partially written), the previously created delegate is kept. The failed reload is not retried until
- * the file content changes again, so a broken truststore does not cause a reload attempt (and a WARN log)
- * on every call.
+ * or only partially written), the previously created delegate is kept. A snapshot that was read but could not
+ * be loaded is not retried until the file content changes again, so a broken truststore does not cause a
+ * reload attempt (and a WARN log) on every call. A failure to read the file at all, such as a temporary
+ * permission problem, is retried on the next call instead, because fixing the permission does not change the
+ * file metadata. The warning for a read failure is logged once per observed file state, not on every call.
  * <p>
  * Gating the hash check on file attributes keeps the steady-state path to a single metadata lookup, but an
  * in-place overwrite with different content of the exact same size within the same file-system timestamp tick
@@ -56,6 +58,9 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
 
     private volatile SSLSocketFactory delegate;
     private volatile FileState lastState;
+    // Guarded by reloadLock. The file state for which a read failure warning was already logged,
+    // so retrying the read on every call does not warn on every call.
+    private FileMetadata warnedReadFailureMetadata;
 
     /**
      * Create a new instance wrapping a delegate created by the given function.
@@ -135,12 +140,25 @@ public class ReloadableSSLSocketFactory extends SSLSocketFactory {
         try {
             snapshot = Files.readAllBytes(truststorePath);
             contentHash = computeSha256(snapshot);
+        } catch (NoSuchFileException e) {
+            // The file vanished between the metadata lookup and the read. Record MISSING as in the
+            // missing-file branch above: restoring the file changes the metadata and is detected.
+            log.warn("Truststore file is missing or unreadable: {} - keeping the previously loaded truststore", truststoreFile);
+            lastState = new FileState(FileMetadata.MISSING, previous.contentHash);
+            return;
         } catch (IOException e) {
-            log.warn("Failed to read truststore: {} - keeping the previously loaded truststore", truststoreFile, e);
-            FileMetadata observed = e instanceof NoSuchFileException ? FileMetadata.MISSING : metadata;
-            lastState = new FileState(observed, previous.contentHash);
+            // The file could not be read, for example because of a temporary permission problem.
+            // Do not record the observed metadata as processed: restoring readability does not change
+            // the metadata, so caching it here would prevent the reload from ever being retried and
+            // leave the old truststore active. Leaving lastState unchanged makes the next call retry
+            // the read. Warn only once per observed file state so the retry does not log on every call.
+            if (!metadata.equals(warnedReadFailureMetadata)) {
+                log.warn("Failed to read truststore: {} - keeping the previously loaded truststore", truststoreFile, e);
+                warnedReadFailureMetadata = metadata;
+            }
             return;
         }
+        warnedReadFailureMetadata = null;
 
         if (MessageDigest.isEqual(contentHash, previous.contentHash)) {
             // Content is unchanged (for example after a Kubernetes Secret/ConfigMap symlink refresh or touch).

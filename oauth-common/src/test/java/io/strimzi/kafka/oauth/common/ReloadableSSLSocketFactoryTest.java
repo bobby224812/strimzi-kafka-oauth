@@ -5,6 +5,7 @@
 package io.strimzi.kafka.oauth.common;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import javax.net.ssl.SSLContext;
@@ -15,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.KeyStore;
 import java.security.cert.Certificate;
 import java.security.cert.CertificateFactory;
@@ -508,6 +510,40 @@ public class ReloadableSSLSocketFactoryTest {
         Assert.assertTrue(file.setLastModified(modified + 20_000));
         factory.createSocket().close();
         Assert.assertEquals(3, calls.get());
+        Assert.assertNotSame(delegate, factory.currentDelegate());
+    }
+
+    @Test
+    public void testReadFailureIsRetriedAfterPermissionRestored() throws Exception {
+        File file = createTempTruststoreFile();
+        long modified = System.currentTimeMillis();
+        Assert.assertTrue(file.setLastModified(modified));
+
+        AtomicInteger calls = new AtomicInteger();
+        ReloadableSSLSocketFactory factory = new ReloadableSSLSocketFactory(file, countingSupplier(calls));
+        SSLSocketFactory delegate = factory.currentDelegate();
+
+        // Rotate the truststore, then make the new file unreadable.
+        Files.writeString(file.toPath(), "rotated-content");
+        Assert.assertTrue(file.setLastModified(modified + 10_000));
+        try {
+            Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("---------"));
+            // Running as root can still read the file, in which case this scenario cannot be simulated.
+            Assume.assumeFalse("File is still readable without permissions, cannot simulate a read failure",
+                    Files.isReadable(file.toPath()));
+
+            // The read fails: the previous delegate is kept.
+            factory.createSocket().close();
+            Assert.assertEquals(1, calls.get());
+            Assert.assertSame(delegate, factory.currentDelegate());
+        } finally {
+            Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rw-------"));
+        }
+
+        // Restoring readability does not change the content or metadata, but the next call must retry
+        // the read and pick up the rotated truststore.
+        factory.createSocket().close();
+        Assert.assertEquals("A read failure should be retried once the file is readable again", 2, calls.get());
         Assert.assertNotSame(delegate, factory.currentDelegate());
     }
 
